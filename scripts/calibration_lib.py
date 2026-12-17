@@ -9,6 +9,7 @@ import glob
 import json
 import math
 import os
+import re
 from typing import Iterable, List, Sequence, Tuple
 
 
@@ -114,8 +115,15 @@ class CalibrationTable:
             raise ValueError(f"counts size {len(self.counts)} does not match expected {expected}")
 
     def lookup(self, theta: float, energy: float) -> float:
+        """
+        Return the scale factor as LCContent's ThetaEnergyTable::GetCorrection does: 1 for theta outside
+        the table or energy below the first edge; the last energy bin for energy at or above the last edge.
+        """
         i_theta = find_bin(self.theta_edges, theta)
-        i_energy = find_bin(self.energy_edges, energy)
+        if energy >= self.energy_edges[-1]:
+            i_energy = len(self.energy_edges) - 2
+        else:
+            i_energy = find_bin(self.energy_edges, energy)
         if i_theta < 0 or i_energy < 0:
             return 1.0
         n_energy = len(self.energy_edges) - 1
@@ -264,6 +272,76 @@ def combine_branch_ddmarlin_params(
     }
 
 
+INPUT_FORMATS = ("auto", "edm4hep", "lcio")
+
+# Per-format defaults, used when --file-glob or --mc-collection is not given.
+FORMAT_DEFAULTS = {
+    "edm4hep": {"file_glob": "*.edm4hep.root", "mc_collection": "MCParticles"},
+    "lcio": {"file_glob": "*.slcio", "mc_collection": "MCParticle"},
+}
+
+
+def add_input_format_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--input-format",
+        choices=INPUT_FORMATS,
+        default="auto",
+        help="Input file format. 'auto' decides from the file extensions (.slcio = lcio, .root = edm4hep).",
+    )
+
+
+def detect_input_format(files: Sequence[str]) -> str:
+    """Return 'lcio' or 'edm4hep' from the file extensions; all files must share one format."""
+    formats = set()
+    for fname in files:
+        if fname.endswith(".slcio"):
+            formats.add("lcio")
+        elif fname.endswith(".root"):
+            formats.add("edm4hep")
+        else:
+            raise RuntimeError(f"Cannot tell the format of {fname} from its extension; pass --input-format.")
+    if len(formats) != 1:
+        raise RuntimeError(f"Input files mix formats {sorted(formats)}; give one format per input list.")
+    return formats.pop()
+
+
+def resolve_input_files(
+    inputs: Sequence[str], input_format: str, file_glob, recursive: bool
+) -> Tuple[List[str], str]:
+    """
+    Expand the inputs into files and decide their format.
+
+    Without --file-glob, directories are searched with the glob of the chosen format, or with
+    both formats' globs when the format is 'auto'. Returns (files, format); the format is None
+    when no files are found and the format is 'auto'.
+    """
+    if file_glob:
+        files = expand_input_paths(inputs, file_glob, recursive=recursive)
+    elif input_format != "auto":
+        files = expand_input_paths(inputs, FORMAT_DEFAULTS[input_format]["file_glob"], recursive=recursive)
+    else:
+        files = sorted(
+            set(
+                f
+                for defaults in FORMAT_DEFAULTS.values()
+                for f in expand_input_paths(inputs, defaults["file_glob"], recursive=recursive)
+            )
+        )
+
+    if input_format != "auto":
+        return files, input_format
+    if not files:
+        return files, None
+    return files, detect_input_format(files)
+
+
+def resolve_mc_collection(mc_collection, input_format: str) -> str:
+    """Return the requested MC collection name, or the default name for the input format."""
+    if mc_collection:
+        return mc_collection
+    return FORMAT_DEFAULTS[input_format]["mc_collection"]
+
+
 def setup_lcio_reader(collection_names: Sequence[str]):
     try:
         import pyLCIO  # type: ignore
@@ -274,11 +352,107 @@ def setup_lcio_reader(collection_names: Sequence[str]):
     return reader
 
 
-def mcp_eta(mcp) -> float:
+def iter_events(files: Sequence[str], input_format: str, collection_names: Sequence[str] = ()):
+    """
+    Yield the events of all files in order: LCIO LCEvent objects or podio Frame objects.
+    Use get_collection / require_collection to read collections from either kind.
+    collection_names limits which collections are read. For EDM4hep, only names present in the
+    first event are requested (podio fails on unknown names), and all collections are read if
+    the installed podio does not support selecting them.
+    """
+    if not files:
+        return
+    if input_format == "lcio":
+        reader = setup_lcio_reader(collection_names)
+        for fname in files:
+            reader.open(fname)
+            try:
+                for event in reader:
+                    yield event
+            finally:
+                reader.close()
+    elif input_format == "edm4hep":
+        try:
+            from podio.root_io import Reader  # type: ignore
+        except ImportError as exc:
+            raise RuntimeError("podio is required for EDM4hep input but is not available in this environment") from exc
+        # One reader per file. A single podio reader over several files sets itself up from the first file's
+        # collections and crashes (segmentation fault in podio::ROOTReader::readEntry) when later files hold a
+        # different set, e.g. files written with and without MAIAConfig --dropHits.
+        for fname in files:
+            yield from _iter_edm4hep_file(Reader, fname, [n for n in collection_names if n])
+    else:
+        raise ValueError(f"Unknown input format: {input_format}")
+
+
+def _iter_edm4hep_file(Reader, fname: str, collection_names: List[str]):
+    """
+    Yield the events of one EDM4hep file, reading only the requested collections that the file contains.
+
+    podio raises "<name> is not available from Frame" for a requested collection the file lacks; that name is
+    removed and the request repeated. Events are read by index, so reading entry 0 for this check does not
+    shift the iteration (iterating after an indexed read would start at entry 1).
+    """
+    reader = Reader([fname])
+    names = list(collection_names)
+    while True:
+        try:
+            events = reader.get("events", coll_names=names) if names else reader.get("events")
+        except TypeError:  # podio without collection selection: read everything
+            events, names = reader.get("events"), []
+        n_events = len(events)
+        if n_events == 0:
+            return
+        try:
+            first = events[0]
+            break
+        except Exception as exc:
+            match = re.search(r"(\S+) is not available from Frame", str(exc))
+            if not match or match.group(1) not in names:
+                raise
+            names.remove(match.group(1))
+    yield first
+    for i in range(1, n_events):
+        yield events[i]
+
+
+def get_collection(event, name: str):
+    """Return the named collection of an LCIO event or podio frame, or None if it is absent."""
+    try:
+        if hasattr(event, "getCollection"):
+            return event.getCollection(name)
+        return event.get(name)
+    except Exception:
+        return None
+
+
+def require_collection(event, name: str):
+    """Return the named collection, raising an error that names it if it is absent."""
+    collection = get_collection(event, name)
+    if collection is None:
+        raise RuntimeError(f"Collection '{name}' not found in event; check --mc-collection / --input-format.")
+    return collection
+
+
+def collection_elements(collection):
+    """Iterate over the elements of an LCIO LCCollection or a podio collection."""
+    if hasattr(collection, "getNumberOfElements"):
+        for i in range(collection.getNumberOfElements()):
+            yield collection.getElementAt(i)
+    else:
+        yield from collection
+
+
+def _momentum_xyz(mcp) -> Tuple[float, float, float]:
+    """Return (px, py, pz). LCIO returns an indexable array; EDM4hep returns a Vector3d with x, y, z."""
     momentum = mcp.getMomentum()
-    px = float(momentum[0])
-    py = float(momentum[1])
-    pz = float(momentum[2])
+    if hasattr(momentum, "x"):
+        return float(momentum.x), float(momentum.y), float(momentum.z)
+    return float(momentum[0]), float(momentum[1]), float(momentum[2])
+
+
+def mcp_eta(mcp) -> float:
+    px, py, pz = _momentum_xyz(mcp)
     p = math.sqrt(px * px + py * py + pz * pz)
     if p <= 0.0:
         return 999.0
@@ -291,11 +465,8 @@ def mcp_eta(mcp) -> float:
 
 
 def mcp_theta(mcp) -> float:
-    momentum = mcp.getMomentum()
-    px = float(momentum[0])
-    py = float(momentum[1])
-    pz = float(momentum[2])
-    p = math.sqrt(px * px + py * py + pz * pz)
+    px, py, pz = _momentum_xyz(mcp)
+    p =math.sqrt(px * px + py * py + pz * pz)
     if p <= 0.0:
         return 0.0
     cos_theta = max(-1.0, min(1.0, pz / p))
@@ -309,7 +480,7 @@ def find_single_primary(
     require_single: bool,
 ):
     matches = []
-    for mcp in mcp_collection:
+    for mcp in collection_elements(mcp_collection):
         if mcp.getGeneratorStatus() != 1:
             continue
         if abs(mcp.getPDG()) not in pdg_ids:
@@ -326,24 +497,19 @@ def find_single_primary(
 
 
 def sum_collection_energy(event, name: str) -> float:
-    try:
-        collection = event.getCollection(name)
-    except Exception:
+    collection = get_collection(event, name)
+    if collection is None:
         return 0.0
-    return sum(hit.getEnergy() for hit in collection)
+    return sum(hit.getEnergy() for hit in collection_elements(collection))
 
 
 def get_best_cluster(event, cluster_collection: str):
-    try:
-        collection = event.getCollection(cluster_collection)
-    except Exception:
-        return None
-    if collection.getNumberOfElements() <= 0:
+    collection = get_collection(event, cluster_collection)
+    if collection is None:
         return None
     best = None
     best_energy = -1.0
-    for i in range(collection.getNumberOfElements()):
-        cluster = collection.getElementAt(i)
+    for cluster in collection_elements(collection):
         energy = float(cluster.getEnergy())
         if energy > best_energy:
             best_energy = energy
@@ -379,7 +545,13 @@ def add_common_args(parser: argparse.ArgumentParser) -> None:
         required=True,
         help="Input files/directories/globs. Directories are expanded with --file-glob.",
     )
-    parser.add_argument("--file-glob", default="*.slcio", help="Glob used when an input is a directory.")
+    parser.add_argument(
+        "--file-glob",
+        default=None,
+        help="Glob used when an input is a directory (default: *.edm4hep.root for edm4hep, *.slcio for lcio, "
+        "both for auto).",
+    )
+    add_input_format_args(parser)
     parser.add_argument(
         "--recursive",
         action="store_true",
@@ -415,6 +587,50 @@ def add_common_args(parser: argparse.ArgumentParser) -> None:
         default=0.1,
         help="Trim fraction on each side when estimator=trimmed_mean.",
     )
+    parser.add_argument(
+        "--fold-theta",
+        action="store_true",
+        help="Bin theta' = min(theta, pi - theta), combining the two halves of the detector. --theta-bins then "
+        "covers 0..pi/2 and must end at pi/2. The written table is mirrored to 0..pi, so LCContent and the "
+        "validation scripts use it unchanged.",
+    )
+
+
+def check_folded_theta_edges(theta_edges: List[float]) -> List[float]:
+    """Return folded theta edges with the last one set exactly to pi/2; raise if they do not end at pi/2."""
+    if abs(theta_edges[-1] - 0.5 * math.pi) > 1e-4:
+        raise ValueError(f"With --fold-theta the theta bins must end at pi/2 (1.5708), not {theta_edges[-1]}")
+    return list(theta_edges[:-1]) + [0.5 * math.pi]
+
+
+def fold_theta(theta: float) -> float:
+    """Polar angle folded about 90 deg: min(theta, pi - theta), in 0..pi/2."""
+    return min(theta, math.pi - theta)
+
+
+def mirror_folded_table(table: CalibrationTable) -> CalibrationTable:
+    """
+    Expand a table binned in the folded angle min(theta, pi - theta) (edges from 0..pi/2) to 0..pi: the rows for
+    theta > pi/2 are the folded rows in reverse order, so a lookup with the unfolded theta gives the folded factor.
+    Mirrored cells keep the counts of the combined (folded) cell.
+    """
+    edges = list(table.theta_edges)
+    if abs(edges[-1] - 0.5 * math.pi) > 1e-6:
+        raise ValueError("folded theta edges must end at pi/2")
+    n_energy = len(table.energy_edges) - 1
+    n_theta = len(edges) - 1
+    scales = [table.scales[i * n_energy:(i + 1) * n_energy] for i in range(n_theta)]
+    counts = [table.counts[i * n_energy:(i + 1) * n_energy] for i in range(n_theta)]
+    mirrored = CalibrationTable(
+        domain=table.domain,
+        theta_edges=edges + [math.pi - e for e in reversed(edges[:-1])],
+        energy_edges=list(table.energy_edges),
+        scales=[x for row in scales + scales[::-1] for x in row],
+        counts=[x for row in counts + counts[::-1] for x in row],
+        metadata={**table.metadata, "theta_folded": True, "folded_theta_edges": edges},
+    )
+    mirrored.validate()
+    return mirrored
 
 
 def build_table_from_ratios(
